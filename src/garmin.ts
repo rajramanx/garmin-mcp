@@ -13,6 +13,37 @@ export class GarminError extends Error {
   }
 }
 
+// Transient failures (Garmin 5xx, 429, network errors) get retried with a short backoff.
+// Kept small so a tool call still returns well inside the Worker's time budget.
+const RETRY_DELAYS_MS = [300, 1000];
+
+function isTransient(status: number): boolean {
+  return status === 429 || status >= 500;
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** fetch() that retries transient failures. Returns the last response, or throws the last network error. */
+async function fetchWithRetry(input: string | URL, init: RequestInit): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    let res: Response | undefined;
+    let err: unknown;
+    try {
+      res = await fetch(input, init);
+    } catch (e) {
+      err = e;
+    }
+    const retryable = err !== undefined || (res !== undefined && isTransient(res.status));
+    if (!retryable || attempt >= RETRY_DELAYS_MS.length) {
+      if (res) return res;
+      throw new GarminError(503, `Could not reach Garmin: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    // Free the unused body before the next attempt.
+    await res?.body?.cancel();
+    await sleep(RETRY_DELAYS_MS[attempt]);
+  }
+}
+
 function jwtExpiry(token: string): number {
   const part = token.split(".")[1];
   if (!part) throw new GarminError(502, "Garmin token endpoint did not return a JWT");
@@ -38,12 +69,18 @@ async function bearerToken(env: Env, forceRefresh = false): Promise<string> {
     if (cached && cached.fp === fingerprint && cached.exp - now > REFRESH_WINDOW_S) return cached.token;
   }
 
-  const res = await fetch(BASE_URL + TOKEN_PATH, {
+  const res = await fetchWithRetry(BASE_URL + TOKEN_PATH, {
     method: "POST",
     headers: { Accept: "*/*", Authorization: `ApiKey ${env.GARMIN_API_KEY}` },
   });
   if (!res.ok) {
-    throw new GarminError(res.status, `Garmin token exchange failed (${res.status}). Check that the API key is valid and not expired.`);
+    const hint =
+      res.status === 401 || res.status === 403
+        ? "Check that the API key is valid and not expired."
+        : isTransient(res.status)
+          ? `Garmin is not responding right now (tried ${RETRY_DELAYS_MS.length + 1} times). Try again in a few minutes.`
+          : "Unexpected response from Garmin's token endpoint.";
+    throw new GarminError(res.status, `Garmin token exchange failed (${res.status}). ${hint}`);
   }
   const token = (await res.text()).trim();
   const exp = jwtExpiry(token);
@@ -60,11 +97,12 @@ export async function garminGet(env: Env, path: string, query: Query = {}): Prom
   for (const [k, v] of Object.entries(query)) if (v !== undefined) url.searchParams.set(k, String(v));
 
   let token = await bearerToken(env);
-  let res = await fetch(url, { headers: { Accept: "application/json", Authorization: `Bearer ${token}` } });
+  let res = await fetchWithRetry(url, { headers: { Accept: "application/json", Authorization: `Bearer ${token}` } });
   if (res.status === 401) {
     // Token revoked or expired early: get a fresh one and retry once.
+    await res.body?.cancel();
     token = await bearerToken(env, true);
-    res = await fetch(url, { headers: { Accept: "application/json", Authorization: `Bearer ${token}` } });
+    res = await fetchWithRetry(url, { headers: { Accept: "application/json", Authorization: `Bearer ${token}` } });
   }
   if (!res.ok) {
     const body = (await res.text()).slice(0, 300);
